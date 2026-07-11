@@ -1,58 +1,52 @@
-//! Headless authoritative server. Used only by the `src/bin/server.rs` binary.
+//! Layer 3 (server) — authoritative simulation.
 //!
-//! Keeps the match state in flat resources (no entities — nothing renders),
-//! simulates at a fixed tick (60Hz), and broadcasts snapshots every tick. Does not
-//! reference `GameState`, render, or assets.
+//! Pure game state in flat resources: no entities, no render, no sockets. It
+//! reacts to the session layer's messages ([`PlayerConnected`], [`PlayerInput`],
+//! …), steps the shared simulation at a fixed tick, and produces snapshots. The
+//! only thing that leaves this layer is a serialized snapshot handed back to the
+//! session for broadcast.
+//!
+//! Used only by the `src/bin/server.rs` binary.
 
 use bevy::math::Vec2;
 use bevy::prelude::*;
-use std::collections::{BTreeMap, HashMap};
-use std::io;
-use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::collections::BTreeMap;
 
 use crate::net::protocol::{
-    ClientTcp, ClientUdp, DEFAULT_TCP_PORT, DEFAULT_UDP_PORT, PlayerId, ServerTcp, ServerUdp,
+    DEFAULT_TCP_PORT, DEFAULT_UDP_PORT, PlayerId, ServerUdp,
+};
+use crate::net::session::{
+    PlayerConnected, PlayerDisconnected, PlayerInput, Roster, ServerSessions, server_broadcast,
+    server_ingest,
 };
 use crate::net::shared::{TICK_DT, apply_input};
-use crate::net::{drain_frames, write_frame};
+use crate::net::transport::ServerTransport;
 
-/// Disconnects clients that go this long with no traffic at all (see `timeout_clients`).
-const CLIENT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
-
-#[derive(Resource)]
-struct ServerSockets {
-    tcp: TcpListener,
-    udp: UdpSocket,
-}
-
-/// TCP connection accepted but that has not yet sent `Hello`.
-struct PendingConn {
-    tcp: TcpStream,
-    recv_buf: Vec<u8>,
-}
-
-/// A client already inside the match.
-struct ClientConn {
-    tcp: TcpStream,
-    recv_buf: Vec<u8>,
-    token: u64,
-    /// UDP address, learned from the first valid packet.
-    udp_addr: Option<SocketAddr>,
-    /// Pending inputs, indexed by the CLIENT's tick.
-    pending_inputs: BTreeMap<u32, Vec2>,
-    /// Last consumed input; reused if the buffer runs dry (starvation).
-    last_input: Vec2,
-    last_processed_client_tick: u32,
+/// Per-player authoritative state. Purely domain: no transport, no session fields.
+struct SimPlayer {
     pos: Vec2,
-    /// Instant of the last traffic received (TCP or UDP), for timeout.
-    last_seen: std::time::Instant,
+    /// Inputs queued by client tick, awaiting simulation.
+    pending: BTreeMap<u32, Vec2>,
+    /// Last consumed input; reused if the queue runs dry (starvation).
+    last_input: Vec2,
+    /// Highest client tick consumed; echoed in snapshots as the ack point.
+    last_processed: u32,
+}
+
+impl SimPlayer {
+    fn spawn() -> Self {
+        Self {
+            pos: Vec2::ZERO,
+            pending: BTreeMap::new(),
+            last_input: Vec2::ZERO,
+            last_processed: 0,
+        }
+    }
 }
 
 #[derive(Resource, Default)]
-struct ServerWorld {
-    clients: HashMap<PlayerId, ClientConn>,
-    pending: Vec<PendingConn>,
-    next_id: u32,
+struct SimState {
+    players: std::collections::HashMap<PlayerId, SimPlayer>,
     tick: u32,
 }
 
@@ -65,243 +59,83 @@ impl Plugin for NetServerPlugin {
         let udp_addr = std::env::var("SERVER_UDP_ADDR")
             .unwrap_or_else(|_| format!("0.0.0.0:{DEFAULT_UDP_PORT}"));
 
-        let tcp = TcpListener::bind(&tcp_addr).expect("failed to bind TCP");
-        tcp.set_nonblocking(true).expect("TCP non-blocking");
-        let udp = UdpSocket::bind(&udp_addr).expect("failed to bind UDP");
-        udp.set_nonblocking(true).expect("UDP non-blocking");
+        let transport =
+            ServerTransport::bind(&tcp_addr, &udp_addr).expect("failed to bind server sockets");
         info!("server listening — TCP {tcp_addr} / UDP {udp_addr}");
 
-        app.insert_resource(ServerSockets { tcp, udp })
-            .init_resource::<ServerWorld>()
+        app.insert_resource(transport)
+            .init_resource::<ServerSessions>()
+            .init_resource::<Roster>()
+            .init_resource::<SimState>()
+            .add_message::<PlayerConnected>()
+            .add_message::<PlayerDisconnected>()
+            .add_message::<PlayerInput>()
             .add_systems(
                 FixedUpdate,
-                (
-                    accept_tcp_connections,
-                    read_tcp,
-                    read_udp,
-                    timeout_clients,
-                    tick_simulation,
-                    broadcast_snapshot,
-                )
-                    .chain(),
+                (server_ingest, apply_session_events, tick_simulation, broadcast).chain(),
             );
     }
 }
 
-fn accept_tcp_connections(sockets: Res<ServerSockets>, mut world: ResMut<ServerWorld>) {
-    loop {
-        match sockets.tcp.accept() {
-            Ok((stream, addr)) => {
-                if stream.set_nonblocking(true).is_err() {
-                    continue;
-                }
-                let _ = stream.set_nodelay(true);
-                info!("TCP connection from {addr}");
-                world.pending.push(PendingConn {
-                    tcp: stream,
-                    recv_buf: Vec::new(),
-                });
+/// Applies the session layer's messages to the world: add/remove players and
+/// enqueue inputs. Old inputs (already processed) are dropped here, which is where
+/// the wire redundancy collapses back into a single ordered stream.
+fn apply_session_events(
+    mut sim: ResMut<SimState>,
+    mut connected: MessageReader<PlayerConnected>,
+    mut disconnected: MessageReader<PlayerDisconnected>,
+    mut inputs: MessageReader<PlayerInput>,
+) {
+    for e in connected.read() {
+        sim.players.entry(e.player).or_insert_with(SimPlayer::spawn);
+    }
+    for e in disconnected.read() {
+        sim.players.remove(&e.player);
+    }
+    for e in inputs.read() {
+        if let Some(p) = sim.players.get_mut(&e.player) {
+            if e.tick > p.last_processed {
+                p.pending.entry(e.tick).or_insert(e.movement);
             }
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-            Err(_) => break,
         }
     }
 }
 
-fn read_tcp(sockets: Res<ServerSockets>, mut world: ResMut<ServerWorld>) {
-    // 1) Promote pending connections that have already sent Hello.
-    let mut promoted = Vec::new();
-    let mut i = 0;
-    while i < world.pending.len() {
-        let (dead, got_hello) = {
-            let p = &mut world.pending[i];
-            match drain_frames(&mut p.tcp, &mut p.recv_buf) {
-                Ok(None) | Err(_) => (true, false),
-                Ok(Some(frames)) => {
-                    let hello = frames.iter().any(|f| {
-                        matches!(
-                            postcard::from_bytes::<ClientTcp>(f),
-                            Ok(ClientTcp::Hello { .. })
-                        )
-                    });
-                    (false, hello)
-                }
-            }
-        };
-        if dead {
-            world.pending.swap_remove(i);
-        } else if got_hello {
-            let conn = world.pending.swap_remove(i);
-            promoted.push(conn);
-        } else {
-            i += 1;
-        }
-    }
-
-    let udp_port = sockets
-        .udp
-        .local_addr()
-        .map(|a| a.port())
-        .unwrap_or(DEFAULT_UDP_PORT);
-
-    for mut conn in promoted {
-        let id = PlayerId(world.next_id);
-        world.next_id += 1;
-        let token = rand::random::<u64>();
-        let spawn_pos = Vec2::ZERO;
-
-        let current_players: Vec<(PlayerId, [f32; 2])> = world
-            .clients
-            .iter()
-            .map(|(pid, c)| (*pid, [c.pos.x, c.pos.y]))
-            .collect();
-
-        let welcome = ServerTcp::Welcome {
-            player_id: id,
-            token,
-            udp_port,
-            current_players,
-        };
-        if write_frame(&mut conn.tcp, &welcome).is_err() {
-            continue;
-        }
-
-        // Notify existing clients about the new player.
-        let joined = ServerTcp::PlayerJoined {
-            player_id: id,
-            pos: [spawn_pos.x, spawn_pos.y],
-        };
-        for c in world.clients.values_mut() {
-            let _ = write_frame(&mut c.tcp, &joined);
-        }
-
-        info!("player {id:?} joined");
-        world.clients.insert(
-            id,
-            ClientConn {
-                tcp: conn.tcp,
-                recv_buf: conn.recv_buf,
-                token,
-                udp_addr: None,
-                pending_inputs: BTreeMap::new(),
-                last_input: Vec2::ZERO,
-                last_processed_client_tick: 0,
-                pos: spawn_pos,
-                last_seen: std::time::Instant::now(),
-            },
-        );
-    }
-
-    // 2) Process existing clients: Bye/EOF/error drops the client.
-    let mut dead_ids = Vec::new();
-    for (pid, c) in world.clients.iter_mut() {
-        match drain_frames(&mut c.tcp, &mut c.recv_buf) {
-            Ok(None) | Err(_) => dead_ids.push(*pid),
-            Ok(Some(frames)) => {
-                if !frames.is_empty() {
-                    c.last_seen = std::time::Instant::now();
-                }
-                if frames
-                    .iter()
-                    .any(|f| matches!(postcard::from_bytes::<ClientTcp>(f), Ok(ClientTcp::Bye)))
-                {
-                    dead_ids.push(*pid);
-                }
-            }
-        }
-    }
-    for id in dead_ids {
-        drop_client(&mut world, id);
-    }
-}
-
-fn read_udp(sockets: Res<ServerSockets>, mut world: ResMut<ServerWorld>) {
-    let mut buf = [0u8; 1500];
-    loop {
-        match sockets.udp.recv_from(&mut buf) {
-            Ok((n, addr)) => {
-                let Ok(msg) = postcard::from_bytes::<ClientUdp>(&buf[..n]) else {
-                    continue;
-                };
-                let Some(c) = world.clients.get_mut(&msg.player_id) else {
-                    continue;
-                };
-                if c.token != msg.token {
-                    continue;
-                }
-                c.udp_addr = Some(addr);
-                c.last_seen = std::time::Instant::now();
-                for (i, mv) in msg.inputs.iter().enumerate() {
-                    let tick = msg.first_tick + i as u32;
-                    if tick > c.last_processed_client_tick {
-                        c.pending_inputs
-                            .entry(tick)
-                            .or_insert_with(|| Vec2::new(mv[0], mv[1]));
-                    }
-                }
-            }
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-            Err(_) => break,
-        }
-    }
-}
-
-fn timeout_clients(mut world: ResMut<ServerWorld>) {
-    let now = std::time::Instant::now();
-    let dead: Vec<PlayerId> = world
-        .clients
-        .iter()
-        .filter(|(_, c)| now.duration_since(c.last_seen) > CLIENT_TIMEOUT)
-        .map(|(id, _)| *id)
-        .collect();
-    for id in dead {
-        info!("player {id:?} timed out (no traffic)");
-        drop_client(&mut world, id);
-    }
-}
-
-fn tick_simulation(mut world: ResMut<ServerWorld>) {
-    world.tick += 1;
-    for c in world.clients.values_mut() {
-        let mv = if let Some((t, mv)) = c.pending_inputs.pop_first() {
-            c.last_processed_client_tick = t;
-            c.last_input = mv;
+/// Advances the simulation one tick: each player consumes one queued input (or
+/// repeats its last one) and integrates. Refreshes the roster read model.
+fn tick_simulation(mut sim: ResMut<SimState>, mut roster: ResMut<Roster>) {
+    sim.tick += 1;
+    for p in sim.players.values_mut() {
+        let mv = if let Some((t, mv)) = p.pending.pop_first() {
+            p.last_processed = t;
+            p.last_input = mv;
             mv
         } else {
-            c.last_input
+            p.last_input
         };
-        c.pos = apply_input(c.pos, mv, TICK_DT);
+        p.pos = apply_input(p.pos, mv, TICK_DT);
     }
+    roster.0 = sim
+        .players
+        .iter()
+        .map(|(id, p)| (*id, [p.pos.x, p.pos.y]))
+        .collect();
 }
 
-fn broadcast_snapshot(sockets: Res<ServerSockets>, world: Res<ServerWorld>) {
-    let players: Vec<(PlayerId, [f32; 2], u32)> = world
-        .clients
+/// Serializes the current snapshot and hands it to the session layer to send to
+/// every connected player.
+fn broadcast(sim: Res<SimState>, sessions: Res<ServerSessions>, transport: Res<ServerTransport>) {
+    let players: Vec<(PlayerId, [f32; 2], u32)> = sim
+        .players
         .iter()
-        .map(|(id, c)| (*id, [c.pos.x, c.pos.y], c.last_processed_client_tick))
+        .map(|(id, p)| (*id, [p.pos.x, p.pos.y], p.last_processed))
         .collect();
     let snap = ServerUdp {
-        server_tick: world.tick,
+        server_tick: sim.tick,
         players,
     };
     let Ok(bytes) = postcard::to_allocvec(&snap) else {
         return;
     };
-    for c in world.clients.values() {
-        if let Some(addr) = c.udp_addr {
-            let _ = sockets.udp.send_to(&bytes, addr);
-        }
-    }
-}
-
-/// Removes a client and notifies the others.
-fn drop_client(world: &mut ServerWorld, id: PlayerId) {
-    if world.clients.remove(&id).is_none() {
-        return;
-    }
-    info!("player {id:?} left");
-    let left = ServerTcp::PlayerLeft { player_id: id };
-    for c in world.clients.values_mut() {
-        let _ = write_frame(&mut c.tcp, &left);
-    }
+    server_broadcast(&sessions, &transport, &bytes);
 }

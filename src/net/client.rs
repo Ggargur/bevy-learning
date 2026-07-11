@@ -1,28 +1,25 @@
-//! Network client.
+//! Layer 3 (client) — prediction, reconciliation, interpolation.
 //!
-//! Per fixed-tick flow (60Hz): receives snapshots and reconciles the local player,
-//! samples input and predicts the next state, sends input over UDP. Remote
-//! players are interpolated in `Update` from a snapshot buffer.
-//!
-//! TCP carries the session lifecycle (handshake, join/leave); UDP carries
-//! per-tick input and snapshots.
+//! This is the client's half of the simulation. It never touches a socket: the
+//! session layer's systems ([`client_recv_tcp`], [`client_recv_udp`],
+//! [`client_send_input`]) turn the network into messages, and the systems here
+//! consume those messages to predict the local player, reconcile against the
+//! authoritative snapshots, interpolate remotes, and manage entities.
 
 use bevy::math::Vec2;
 use bevy::prelude::*;
 use std::collections::{HashMap, VecDeque};
-use std::io::{self, Read};
-use std::net::{SocketAddr, TcpStream, ToSocketAddrs, UdpSocket};
-use std::time::{Duration, Instant};
 
 use crate::GameState;
 use crate::actions::Actions;
 use crate::loading::TextureAssets;
-use crate::net::protocol::{
-    ClientTcp, ClientUdp, DEFAULT_TCP_PORT, INPUT_REDUNDANCY, PROTOCOL_VERSION, PlayerId, ServerTcp,
-    ServerUdp,
+use crate::net::protocol::PlayerId;
+use crate::net::session::{
+    ClientSession, LocalInput, RemoteJoined, RemoteLeft, ServerConnectionLost, SnapshotReceived,
+    client_disconnect, client_recv_tcp, client_recv_udp, client_send_input, connect,
 };
 use crate::net::shared::{TICK_DT, TICK_HZ, apply_input};
-use crate::net::{drain_frames, write_frame};
+use crate::net::transport::ClientTransport;
 use crate::player::{LocalPlayer, Player, RemotePlayer};
 
 /// Prediction history size (~2s @ 60Hz). Indexed by `tick % HISTORY_LEN`.
@@ -35,73 +32,6 @@ const INTERP_DELAY_TICKS: f64 = 2.0;
 const REMOTE_BUFFER_CAP: usize = 32;
 
 // ============================ Resources ============================
-
-#[derive(Resource)]
-struct NetClient {
-    tcp: TcpStream,
-    tcp_buf: Vec<u8>,
-    udp: UdpSocket,
-    my_id: PlayerId,
-    token: u64,
-    /// Artificial latency in ms (env `NET_FAKE_LAG_MS`); 0 = off.
-    lag_ms: u64,
-    send_queue: VecDeque<(Instant, Vec<u8>)>,
-    recv_queue: VecDeque<(Instant, Vec<u8>)>,
-}
-
-impl NetClient {
-    /// Sends a UDP datagram, respecting the artificial latency.
-    fn udp_send(&mut self, bytes: Vec<u8>) {
-        if self.lag_ms == 0 {
-            let _ = self.udp.send(&bytes);
-        } else {
-            let at = Instant::now() + Duration::from_millis(self.lag_ms);
-            self.send_queue.push_back((at, bytes));
-        }
-        self.flush_send();
-    }
-
-    fn flush_send(&mut self) {
-        let now = Instant::now();
-        while let Some((at, _)) = self.send_queue.front() {
-            if *at <= now {
-                let (_, bytes) = self.send_queue.pop_front().unwrap();
-                let _ = self.udp.send(&bytes);
-            } else {
-                break;
-            }
-        }
-    }
-
-    /// Drains the UDP socket and returns the datagrams already released by the latency.
-    fn udp_recv_ready(&mut self) -> Vec<Vec<u8>> {
-        let mut buf = [0u8; 1500];
-        loop {
-            match self.udp.recv(&mut buf) {
-                Ok(n) => {
-                    let at = if self.lag_ms == 0 {
-                        Instant::now()
-                    } else {
-                        Instant::now() + Duration::from_millis(self.lag_ms)
-                    };
-                    self.recv_queue.push_back((at, buf[..n].to_vec()));
-                }
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                Err(_) => break,
-            }
-        }
-        let now = Instant::now();
-        let mut ready = Vec::new();
-        while let Some((at, _)) = self.recv_queue.front() {
-            if *at <= now {
-                ready.push(self.recv_queue.pop_front().unwrap().1);
-            } else {
-                break;
-            }
-        }
-        ready
-    }
-}
 
 #[derive(Resource)]
 struct PredictionHistory {
@@ -137,24 +67,38 @@ pub struct NetClientPlugin;
 
 impl Plugin for NetClientPlugin {
     fn build(&self, app: &mut App) {
-        app.add_systems(OnEnter(GameState::Playing), connect_to_server)
+        app.add_message::<RemoteJoined>()
+            .add_message::<RemoteLeft>()
+            .add_message::<SnapshotReceived>()
+            .add_message::<ServerConnectionLost>()
+            .add_message::<LocalInput>()
+            .add_systems(OnEnter(GameState::Playing), connect_to_server)
             .add_systems(OnExit(GameState::Playing), teardown)
             .add_systems(
                 Update,
-                (client_tcp_recv, interpolate_remote_players)
+                (client_recv_tcp, handle_remote_lifecycle)
+                    .chain()
                     .run_if(in_state(GameState::Playing))
-                    .run_if(resource_exists::<NetClient>),
+                    .run_if(resource_exists::<ClientTransport>),
             )
             .add_systems(
                 Update,
-                handle_escape.run_if(in_state(GameState::Playing)),
+                (interpolate_remote_players, handle_connection_lost)
+                    .run_if(in_state(GameState::Playing))
+                    .run_if(resource_exists::<ClientTransport>),
             )
+            .add_systems(Update, handle_escape.run_if(in_state(GameState::Playing)))
             .add_systems(
                 FixedUpdate,
-                (client_udp_recv_and_reconcile, sample_and_predict, send_input_udp)
+                (
+                    client_recv_udp,
+                    feed_and_reconcile,
+                    sample_and_predict,
+                    client_send_input,
+                )
                     .chain()
                     .run_if(in_state(GameState::Playing))
-                    .run_if(resource_exists::<NetClient>),
+                    .run_if(resource_exists::<ClientTransport>),
             );
     }
 }
@@ -165,19 +109,23 @@ fn connect_to_server(
     mut commands: Commands,
     textures: Res<TextureAssets>,
     mut next_state: ResMut<NextState<GameState>>,
+    mut joined: MessageWriter<RemoteJoined>,
 ) {
-    match try_connect() {
-        Ok((net, current_players, my_id)) => {
+    match connect() {
+        Ok(conn) => {
+            let my_id = conn.session.my_id;
             commands.spawn((
                 Sprite::from_image(textures.bevy.clone()),
                 Transform::from_translation(Vec3::new(0., 0., 1.)),
                 Player { id: my_id },
                 LocalPlayer,
             ));
-            for (id, pos) in current_players {
-                spawn_remote(&mut commands, &textures, id, pos);
+            // Spawn the initial roster through the same message path as later joins.
+            for (id, pos) in conn.roster {
+                joined.write(RemoteJoined { player: id, pos });
             }
-            commands.insert_resource(net);
+            commands.insert_resource(conn.transport);
+            commands.insert_resource(conn.session);
             commands.insert_resource(PredictionHistory::new(Vec2::ZERO));
             commands.insert_resource(RemoteBuffers::default());
             commands.insert_resource(InterpClock::default());
@@ -188,90 +136,6 @@ fn connect_to_server(
             next_state.set(GameState::Menu);
         }
     }
-}
-
-fn try_connect() -> io::Result<(NetClient, Vec<(PlayerId, Vec2)>, PlayerId)> {
-    let host = std::env::var("BEVY_GAME_SERVER").unwrap_or_else(|_| "127.0.0.1".into());
-    let tcp_target = format!("{host}:{DEFAULT_TCP_PORT}");
-    let addr: SocketAddr = tcp_target
-        .to_socket_addrs()?
-        .next()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "invalid address"))?;
-
-    let mut tcp = TcpStream::connect_timeout(&addr, Duration::from_secs(2))?;
-    tcp.set_nodelay(true).ok();
-    write_frame(
-        &mut tcp,
-        &ClientTcp::Hello {
-            protocol: PROTOCOL_VERSION,
-        },
-    )?;
-
-    // Handshake: blocks (with a deadline) waiting for the single Welcome frame.
-    let payload = read_frame_blocking(&mut tcp, Duration::from_secs(2))?;
-    let welcome: ServerTcp = postcard::from_bytes(&payload)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-    let (my_id, token, udp_port, current) = match welcome {
-        ServerTcp::Welcome {
-            player_id,
-            token,
-            udp_port,
-            current_players,
-        } => (player_id, token, udp_port, current_players),
-        ServerTcp::Reject { reason } => {
-            return Err(io::Error::new(io::ErrorKind::ConnectionRefused, reason));
-        }
-        _ => return Err(io::Error::new(io::ErrorKind::InvalidData, "expected Welcome")),
-    };
-
-    // From here on, everything is non-blocking.
-    tcp.set_nonblocking(true)?;
-
-    let udp = UdpSocket::bind("0.0.0.0:0")?;
-    udp.connect(format!("{host}:{udp_port}"))?;
-    udp.set_nonblocking(true)?;
-
-    let lag_ms = std::env::var("NET_FAKE_LAG_MS")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(0);
-    if lag_ms > 0 {
-        info!("artificial latency active: {lag_ms}ms");
-    }
-
-    let players = current
-        .into_iter()
-        .map(|(id, p)| (id, Vec2::new(p[0], p[1])))
-        .collect();
-
-    Ok((
-        NetClient {
-            tcp,
-            tcp_buf: Vec::new(),
-            udp,
-            my_id,
-            token,
-            lag_ms,
-            send_queue: VecDeque::new(),
-            recv_queue: VecDeque::new(),
-        },
-        players,
-        my_id,
-    ))
-}
-
-/// Reads a length-prefixed frame in blocking mode (used only in the handshake).
-fn read_frame_blocking(stream: &mut TcpStream, timeout: Duration) -> io::Result<Vec<u8>> {
-    stream.set_read_timeout(Some(timeout))?;
-    let mut len_buf = [0u8; 4];
-    stream.read_exact(&mut len_buf)?;
-    let len = u32::from_le_bytes(len_buf) as usize;
-    if len > 64 * 1024 {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "frame too large"));
-    }
-    let mut payload = vec![0u8; len];
-    stream.read_exact(&mut payload)?;
-    Ok(payload)
 }
 
 fn spawn_remote(commands: &mut Commands, textures: &TextureAssets, id: PlayerId, pos: Vec2) {
@@ -286,102 +150,67 @@ fn spawn_remote(commands: &mut Commands, textures: &TextureAssets, id: PlayerId,
     ));
 }
 
-// ============================ TCP (game state) ============================
-
-fn client_tcp_recv(
-    mut net: ResMut<NetClient>,
+/// Spawns/despawns remote entities in response to the session's lifecycle messages.
+fn handle_remote_lifecycle(
     mut commands: Commands,
     textures: Res<TextureAssets>,
+    mut joined: MessageReader<RemoteJoined>,
+    mut left: MessageReader<RemoteLeft>,
     remote_q: Query<(Entity, &Player), With<RemotePlayer>>,
     mut remotes: ResMut<RemoteBuffers>,
-    mut next_state: ResMut<NextState<GameState>>,
 ) {
-    let frames = {
-        let net = &mut *net;
-        match drain_frames(&mut net.tcp, &mut net.tcp_buf) {
-            Ok(Some(frames)) => frames,
-            Ok(None) | Err(_) => {
-                warn!("connection to server lost");
-                next_state.set(GameState::Menu);
-                return;
+    for e in joined.read() {
+        spawn_remote(&mut commands, &textures, e.player, e.pos);
+    }
+    for e in left.read() {
+        for (ent, p) in &remote_q {
+            if p.id == e.player {
+                commands.entity(ent).despawn();
             }
         }
-    };
-
-    for f in frames {
-        let Ok(msg) = postcard::from_bytes::<ServerTcp>(&f) else {
-            continue;
-        };
-        match msg {
-            ServerTcp::PlayerJoined { player_id, pos } => {
-                info!("{player_id:?} joined");
-                spawn_remote(&mut commands, &textures, player_id, Vec2::new(pos[0], pos[1]));
-            }
-            ServerTcp::PlayerLeft { player_id } => {
-                info!("{player_id:?} left");
-                for (e, p) in &remote_q {
-                    if p.id == player_id {
-                        commands.entity(e).despawn();
-                    }
-                }
-                remotes.0.remove(&player_id);
-            }
-            ServerTcp::MatchState { .. } | ServerTcp::Welcome { .. } | ServerTcp::Reject { .. } => {}
-        }
+        remotes.0.remove(&e.player);
     }
 }
 
-// ============================ UDP + reconciliation ============================
+// ============================ Prediction & reconciliation ============================
 
-fn client_udp_recv_and_reconcile(
-    mut net: ResMut<NetClient>,
+/// Feeds the interpolation buffers from every snapshot and reconciles the local
+/// player against the newest one.
+fn feed_and_reconcile(
+    mut snapshots: MessageReader<SnapshotReceived>,
+    session: Res<ClientSession>,
     mut history: ResMut<PredictionHistory>,
     mut remotes: ResMut<RemoteBuffers>,
     mut clock: ResMut<InterpClock>,
     mut local_q: Query<&mut Transform, With<LocalPlayer>>,
 ) {
-    let payloads = net.udp_recv_ready();
-    let my_id = net.my_id;
+    let my_id = session.my_id;
+    let mut newest: Option<(u32, Vec2, u32)> = None;
 
-    let mut newest: Option<ServerUdp> = None;
-    for p in payloads {
-        let Ok(snap) = postcard::from_bytes::<ServerUdp>(&p) else {
-            continue;
-        };
-        // Feeds the interpolation buffers with all remotes.
+    for snap in snapshots.read() {
         for (id, pos, _ack) in &snap.players {
             if *id == my_id {
                 continue;
             }
             let buf = remotes.0.entry(*id).or_default();
             if buf.back().is_none_or(|(t, _)| snap.server_tick > *t) {
-                buf.push_back((snap.server_tick, Vec2::new(pos[0], pos[1])));
+                buf.push_back((snap.server_tick, *pos));
                 while buf.len() > REMOTE_BUFFER_CAP {
                     buf.pop_front();
                 }
             }
         }
         clock.latest_server_tick = clock.latest_server_tick.max(snap.server_tick);
-        if newest
-            .as_ref()
-            .is_none_or(|n| snap.server_tick > n.server_tick)
-        {
-            newest = Some(snap);
+        if let Some((_, pos, ack)) = snap.players.iter().find(|(id, _, _)| *id == my_id) {
+            if newest.is_none_or(|(t, _, _)| snap.server_tick > t) {
+                newest = Some((snap.server_tick, *pos, *ack));
+            }
         }
     }
 
-    let Some(snap) = newest else {
-        return;
-    };
-    let Some((_, pos, acked)) = snap.players.iter().find(|(id, _, _)| *id == my_id) else {
-        return;
-    };
-    reconcile(
-        &mut history,
-        *acked,
-        Vec2::new(pos[0], pos[1]),
-        &mut local_q,
-    );
+    if let Some((_, pos, acked)) = newest {
+        reconcile(&mut history, acked, pos, &mut local_q);
+    }
 }
 
 /// Compares the local prediction at the server-acked tick with the authoritative
@@ -425,10 +254,13 @@ fn write_local(local_q: &mut Query<&mut Transform, With<LocalPlayer>>, pos: Vec2
     }
 }
 
+/// Samples input, advances the prediction one tick, and hands the input to the
+/// session layer via a [`LocalInput`] message.
 fn sample_and_predict(
     actions: Res<Actions>,
     mut history: ResMut<PredictionHistory>,
     mut local_q: Query<&mut Transform, With<LocalPlayer>>,
+    mut out: MessageWriter<LocalInput>,
 ) {
     // NOTE: `set_movement_actions` runs in Update (after RunFixedMainLoop),
     // so this tick consumes the previous frame's Actions — 1 frame of input
@@ -443,28 +275,8 @@ fn sample_and_predict(
     history.inputs[idx] = movement;
     history.predicted_pos[idx] = new_pos;
     write_local(&mut local_q, new_pos);
-}
 
-fn send_input_udp(mut net: ResMut<NetClient>, history: Res<PredictionHistory>) {
-    let tick = history.tick;
-    let start = tick.saturating_sub(INPUT_REDUNDANCY as u32 - 1);
-    let inputs: Vec<[f32; 2]> = (start..=tick)
-        .map(|t| {
-            let mv = history.inputs[(t as usize) % HISTORY_LEN];
-            [mv.x, mv.y]
-        })
-        .collect();
-    let msg = ClientUdp {
-        player_id: net.my_id,
-        token: net.token,
-        first_tick: start,
-        inputs,
-    };
-    if let Ok(bytes) = postcard::to_allocvec(&msg) {
-        net.udp_send(bytes);
-    } else {
-        net.flush_send();
-    }
+    out.write(LocalInput { tick, movement });
 }
 
 // ============================ Remote interpolation ============================
@@ -518,6 +330,15 @@ fn sample_buffer(buf: &VecDeque<(u32, Vec2)>, rt: f64) -> Option<Vec2> {
 
 // ============================ Lifecycle ============================
 
+fn handle_connection_lost(
+    mut lost: MessageReader<ServerConnectionLost>,
+    mut next_state: ResMut<NextState<GameState>>,
+) {
+    if lost.read().next().is_some() {
+        next_state.set(GameState::Menu);
+    }
+}
+
 fn handle_escape(
     keyboard: Res<ButtonInput<KeyCode>>,
     mut next_state: ResMut<NextState<GameState>>,
@@ -528,17 +349,18 @@ fn handle_escape(
 }
 
 fn teardown(
-    net: Option<ResMut<NetClient>>,
+    transport: Option<ResMut<ClientTransport>>,
     mut commands: Commands,
     players: Query<Entity, With<Player>>,
 ) {
-    if let Some(mut net) = net {
-        let _ = write_frame(&mut net.tcp, &ClientTcp::Bye);
+    if let Some(mut transport) = transport {
+        client_disconnect(&mut transport);
     }
     for e in &players {
         commands.entity(e).despawn();
     }
-    commands.remove_resource::<NetClient>();
+    commands.remove_resource::<ClientTransport>();
+    commands.remove_resource::<ClientSession>();
     commands.remove_resource::<PredictionHistory>();
     commands.remove_resource::<RemoteBuffers>();
     commands.remove_resource::<InterpClock>();

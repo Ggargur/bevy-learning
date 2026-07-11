@@ -14,7 +14,9 @@
 pub mod client;
 pub mod protocol;
 pub mod server;
+pub mod session;
 pub mod shared;
+pub mod transport;
 
 use serde::Serialize;
 use std::io::{self, Read, Write};
@@ -30,9 +32,17 @@ const MAX_FRAME_LEN: usize = 64 * 1024;
 pub fn write_frame<T: Serialize>(stream: &mut TcpStream, msg: &T) -> io::Result<()> {
     let payload = postcard::to_allocvec(msg)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    write_payload(stream, &payload)
+}
+
+/// Writes an already-serialized payload as a length-prefixed frame.
+///
+/// The transport layer works with raw bytes; serialization of protocol messages
+/// is the caller's (session layer's) concern.
+pub fn write_payload(stream: &mut TcpStream, payload: &[u8]) -> io::Result<()> {
     let len = payload.len() as u32;
     stream.write_all(&len.to_le_bytes())?;
-    stream.write_all(&payload)?;
+    stream.write_all(payload)?;
     Ok(())
 }
 

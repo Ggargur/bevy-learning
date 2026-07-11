@@ -5,7 +5,7 @@ publish = false
 authors = ["Niklas Eicker <git@nikl.me>"] # ToDo: you are the author ;)
 edition = "2024"
 exclude = ["dist", "build", "assets", "credits"]
-# `cargo run` lança o cliente; o servidor headless é `cargo run --bin server`.
+# `cargo run` launches the client; the headless server is `cargo run --bin server`.
 default-run = "bevy_game"
 
 [workspace]
