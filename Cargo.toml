@@ -5,6 +5,8 @@ publish = false
 authors = ["Niklas Eicker <git@nikl.me>"] # ToDo: you are the author ;)
 edition = "2024"
 exclude = ["dist", "build", "assets", "credits"]
+# `cargo run` lança o cliente; o servidor headless é `cargo run --bin server`.
+default-run = "bevy_game"
 
 [workspace]
 members = ["mobile"]
@@ -62,6 +64,8 @@ bevy_kira_audio = { version = "0.25", features = ["android_shared_stdcxx"] }
 bevy_asset_loader = { version = "0.25.0" }
 rand = { version = "0.9" }
 webbrowser = { version = "1", features = ["hardened"] }
+serde = { version = "1", features = ["derive"] }
+postcard = { version = "1", features = ["use-std"] }
 
 # keep the following in sync with Bevy's dependencies
 winit = { version = "0.30", default-features = false }
