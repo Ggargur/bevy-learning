@@ -14,7 +14,8 @@ impl Plugin for LoadingPlugin {
             LoadingState::new(GameState::Loading)
                 .continue_to_state(GameState::Menu)
                 .load_collection::<AudioAssets>()
-                .load_collection::<TextureAssets>(),
+                .load_collection::<TextureAssets>()
+                .load_collection::<ModelAssets>(),
         );
     }
 }
@@ -34,4 +35,18 @@ pub struct TextureAssets {
     pub bevy: Handle<Image>,
     #[asset(path = "textures/github.png")]
     pub github: Handle<Image>,
+}
+
+/// 3D scenes, converted from FBX to GLB by `tools/convert_models.py`.
+#[derive(AssetCollection, Resource)]
+pub struct ModelAssets {
+    /// First-person hands (viewmodel).
+    #[asset(path = "glb/hands.glb#Scene0")]
+    pub hands: Handle<Scene>,
+    /// Sword held in the viewmodel.
+    #[asset(path = "glb/rustedsword.glb#Scene0")]
+    pub sword: Handle<Scene>,
+    /// Character model used for remote players.
+    #[asset(path = "glb/human.glb#Scene0")]
+    pub human: Handle<Scene>,
 }

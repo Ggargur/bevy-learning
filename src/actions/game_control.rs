@@ -1,8 +1,10 @@
 use bevy::prelude::{ButtonInput, KeyCode, Res};
 
+/// First-person movement intents, resolved against the look yaw into a world
+/// direction by `set_movement_actions`.
 pub enum GameControl {
-    Up,
-    Down,
+    Forward,
+    Back,
     Left,
     Right,
 }
@@ -10,10 +12,10 @@ pub enum GameControl {
 impl GameControl {
     pub fn pressed(&self, keyboard_input: &Res<ButtonInput<KeyCode>>) -> bool {
         match self {
-            GameControl::Up => {
+            GameControl::Forward => {
                 keyboard_input.pressed(KeyCode::KeyW) || keyboard_input.pressed(KeyCode::ArrowUp)
             }
-            GameControl::Down => {
+            GameControl::Back => {
                 keyboard_input.pressed(KeyCode::KeyS) || keyboard_input.pressed(KeyCode::ArrowDown)
             }
             GameControl::Left => {

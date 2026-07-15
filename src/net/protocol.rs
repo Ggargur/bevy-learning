@@ -6,7 +6,7 @@
 
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_VERSION: u16 = 1;
+pub const PROTOCOL_VERSION: u16 = 2;
 pub const DEFAULT_TCP_PORT: u16 = 5000;
 pub const DEFAULT_UDP_PORT: u16 = 5001;
 
@@ -17,6 +17,12 @@ pub const INPUT_REDUNDANCY: usize = 8;
 /// Stable identifier of a player within a match.
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct PlayerId(pub u32);
+
+/// One tick of client intent on the wire: a world-space horizontal movement
+/// vector `[x, z]`, the look yaw (radians), and whether jump is held. The client
+/// resolves look direction into world space before sending, so the server stays
+/// free of trigonometry (a determinism requirement).
+pub type InputCmd = ([f32; 2], f32, bool);
 
 /// Reliable messages from client to server (TCP).
 #[derive(Serialize, Deserialize, Debug)]
@@ -35,11 +41,13 @@ pub enum ServerTcp {
         token: u64,
         /// Server's UDP port.
         udp_port: u16,
-        current_players: Vec<(PlayerId, [f32; 2])>,
+        /// Each already-present player: `(id, position xyz, yaw)`.
+        current_players: Vec<(PlayerId, [f32; 3], f32)>,
     },
     PlayerJoined {
         player_id: PlayerId,
-        pos: [f32; 2],
+        pos: [f32; 3],
+        yaw: f32,
     },
     PlayerLeft {
         player_id: PlayerId,
@@ -63,18 +71,18 @@ pub struct ClientUdp {
     pub player_id: PlayerId,
     pub token: u64,
     pub first_tick: u32,
-    pub inputs: Vec<[f32; 2]>,
+    pub inputs: Vec<InputCmd>,
 }
 
 /// Authoritative snapshot from server to clients (UDP, broadcast).
 ///
-/// For each player: `(id, position, last CLIENT input tick processed)`.
-/// The last field is what the client uses as its reconciliation point, compared
-/// in its own tick space.
+/// For each player: `(id, position xyz, vertical velocity, yaw, last CLIENT input
+/// tick processed)`. The last field is the client's reconciliation point, compared
+/// in its own tick space; `vel_y` lets the client reconcile mid-air jumps exactly.
 #[derive(Serialize, Deserialize, Debug)]
 pub struct ServerUdp {
     pub server_tick: u32,
-    pub players: Vec<(PlayerId, [f32; 2], u32)>,
+    pub players: Vec<(PlayerId, [f32; 3], f32, f32, u32)>,
 }
 
 #[cfg(test)]
@@ -87,7 +95,11 @@ mod tests {
             player_id: PlayerId(7),
             token: 0xDEAD_BEEF_CAFE_0001,
             first_tick: 42,
-            inputs: vec![[1.0, 0.0], [0.0, -1.0], [0.5, 0.5]],
+            inputs: vec![
+                ([1.0, 0.0], 0.0, false),
+                ([0.0, -1.0], 1.5, true),
+                ([0.5, 0.5], -0.7, false),
+            ],
         };
         let bytes = postcard::to_allocvec(&msg).unwrap();
         let back: ClientUdp = postcard::from_bytes(&bytes).unwrap();
@@ -101,7 +113,10 @@ mod tests {
     fn server_udp_roundtrips() {
         let msg = ServerUdp {
             server_tick: 1000,
-            players: vec![(PlayerId(1), [10.0, 20.0], 998), (PlayerId(2), [-5.0, 0.0], 1000)],
+            players: vec![
+                (PlayerId(1), [10.0, 0.0, 20.0], 0.0, 1.2, 998),
+                (PlayerId(2), [-5.0, 3.0, 0.0], -4.5, 0.0, 1000),
+            ],
         };
         let bytes = postcard::to_allocvec(&msg).unwrap();
         let back: ServerUdp = postcard::from_bytes(&bytes).unwrap();

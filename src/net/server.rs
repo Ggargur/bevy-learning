@@ -8,7 +8,7 @@
 //!
 //! Used only by the `src/bin/server.rs` binary.
 
-use bevy::math::Vec2;
+use bevy::math::{Vec2, Vec3};
 use bevy::prelude::*;
 use std::collections::BTreeMap;
 
@@ -22,13 +22,21 @@ use crate::net::session::{
 use crate::net::shared::{TICK_DT, apply_input};
 use crate::net::transport::ServerTransport;
 
+/// One tick of authoritative input: `(world movement, yaw, jump)`.
+type Input = (Vec2, f32, bool);
+
 /// Per-player authoritative state. Purely domain: no transport, no session fields.
 struct SimPlayer {
-    pos: Vec2,
+    pos: Vec3,
+    /// Vertical velocity, integrated by the shared step; sent in snapshots so
+    /// clients reconcile mid-air jumps exactly.
+    vel_y: f32,
+    /// Body facing (radians about +Y), taken from the latest consumed input.
+    yaw: f32,
     /// Inputs queued by client tick, awaiting simulation.
-    pending: BTreeMap<u32, Vec2>,
+    pending: BTreeMap<u32, Input>,
     /// Last consumed input; reused if the queue runs dry (starvation).
-    last_input: Vec2,
+    last_input: Input,
     /// Highest client tick consumed; echoed in snapshots as the ack point.
     last_processed: u32,
 }
@@ -36,9 +44,11 @@ struct SimPlayer {
 impl SimPlayer {
     fn spawn() -> Self {
         Self {
-            pos: Vec2::ZERO,
+            pos: Vec3::ZERO,
+            vel_y: 0.0,
+            yaw: 0.0,
             pending: BTreeMap::new(),
-            last_input: Vec2::ZERO,
+            last_input: (Vec2::ZERO, 0.0, false),
             last_processed: 0,
         }
     }
@@ -95,7 +105,7 @@ fn apply_session_events(
     for e in inputs.read() {
         if let Some(p) = sim.players.get_mut(&e.player) {
             if e.tick > p.last_processed {
-                p.pending.entry(e.tick).or_insert(e.movement);
+                p.pending.entry(e.tick).or_insert((e.movement, e.yaw, e.jump));
             }
         }
     }
@@ -106,29 +116,38 @@ fn apply_session_events(
 fn tick_simulation(mut sim: ResMut<SimState>, mut roster: ResMut<Roster>) {
     sim.tick += 1;
     for p in sim.players.values_mut() {
-        let mv = if let Some((t, mv)) = p.pending.pop_first() {
+        let (mv, yaw, jump) = if let Some((t, input)) = p.pending.pop_first() {
             p.last_processed = t;
-            p.last_input = mv;
-            mv
+            p.last_input = input;
+            input
         } else {
             p.last_input
         };
-        p.pos = apply_input(p.pos, mv, TICK_DT);
+        p.yaw = yaw;
+        (p.pos, p.vel_y) = apply_input(p.pos, p.vel_y, mv, jump, TICK_DT);
     }
     roster.0 = sim
         .players
         .iter()
-        .map(|(id, p)| (*id, [p.pos.x, p.pos.y]))
+        .map(|(id, p)| (*id, [p.pos.x, p.pos.y, p.pos.z], p.yaw))
         .collect();
 }
 
 /// Serializes the current snapshot and hands it to the session layer to send to
 /// every connected player.
 fn broadcast(sim: Res<SimState>, sessions: Res<ServerSessions>, transport: Res<ServerTransport>) {
-    let players: Vec<(PlayerId, [f32; 2], u32)> = sim
+    let players: Vec<(PlayerId, [f32; 3], f32, f32, u32)> = sim
         .players
         .iter()
-        .map(|(id, p)| (*id, [p.pos.x, p.pos.y], p.last_processed))
+        .map(|(id, p)| {
+            (
+                *id,
+                [p.pos.x, p.pos.y, p.pos.z],
+                p.vel_y,
+                p.yaw,
+                p.last_processed,
+            )
+        })
         .collect();
     let snap = ServerUdp {
         server_tick: sim.tick,

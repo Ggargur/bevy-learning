@@ -94,7 +94,7 @@ fn full_session_handshake_movement_and_join_leave() {
             ..
         } => {
             assert!(
-                current_players.iter().any(|(id, _)| *id == id_a),
+                current_players.iter().any(|(id, _, _)| *id == id_a),
                 "B should see A in the roster"
             );
             player_id
@@ -118,12 +118,12 @@ fn full_session_handshake_movement_and_join_leave() {
     udp.connect(("127.0.0.1", udp_port)).unwrap();
     udp.set_read_timeout(Some(Duration::from_millis(200))).unwrap();
 
-    let mut last_pos = [0f32; 2];
+    let mut last_pos = [0f32; 3];
     let mut last_ack = 0u32;
     let mut saw_both = false;
     for tick in 1..=90u32 {
         let start = tick.saturating_sub(7);
-        let inputs: Vec<[f32; 2]> = (start..=tick).map(|_| [1.0, 0.0]).collect();
+        let inputs: Vec<_> = (start..=tick).map(|_| ([1.0, 0.0], 0.0, false)).collect();
         let msg = ClientUdp {
             player_id: id_a,
             token: token_a,
@@ -138,7 +138,9 @@ fn full_session_handshake_movement_and_join_leave() {
             if snap.players.len() >= 2 {
                 saw_both = true;
             }
-            if let Some((_, pos, ack)) = snap.players.iter().find(|(id, _, _)| *id == id_a) {
+            if let Some((_, pos, _vel_y, _yaw, ack)) =
+                snap.players.iter().find(|(id, _, _, _, _)| *id == id_a)
+            {
                 last_pos = *pos;
                 last_ack = *ack;
             }
@@ -150,6 +152,7 @@ fn full_session_handshake_movement_and_join_leave() {
     assert!(saw_both, "snapshot never contained both players");
     assert!(last_pos[0] > 0.0, "player did not move in +x: {last_pos:?}");
     assert!(last_pos[1].abs() < 1e-3, "y should stay 0: {last_pos:?}");
+    assert!(last_pos[2].abs() < 1e-3, "z should stay 0: {last_pos:?}");
     // The server consumes 1 input per tick, all +x -> pos.x == ack * speed * dt.
     let expected = last_ack as f32 * PLAYER_SPEED * TICK_DT;
     assert!(
@@ -232,13 +235,14 @@ fn udp_rejects_wrong_token() {
             player_id: id,
             token: wrong,
             first_tick: tick,
-            inputs: vec![[1.0, 0.0]],
+            inputs: vec![([1.0, 0.0], 0.0, false)],
         };
         udp.send(&postcard::to_allocvec(&msg).unwrap()).unwrap();
         let mut buf = [0u8; 1500];
         if let Ok(n) = udp.recv(&mut buf) {
             let snap: ServerUdp = postcard::from_bytes(&buf[..n]).unwrap();
-            if let Some((_, pos, _)) = snap.players.iter().find(|(pid, _, _)| *pid == id) {
+            if let Some((_, pos, _, _, _)) = snap.players.iter().find(|(pid, _, _, _, _)| *pid == id)
+            {
                 last_x = pos[0];
             }
         }

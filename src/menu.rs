@@ -34,7 +34,8 @@ struct Menu;
 
 fn setup_menu(mut commands: Commands, textures: Res<TextureAssets>) {
     info!("menu");
-    commands.spawn((Camera2d, Msaa::Off));
+    // Tagged `Menu` so it is despawned on exit; the 3D game spawns its own cameras.
+    commands.spawn((Camera2d, Msaa::Off, Menu));
     commands
         .spawn((
             Node {

@@ -10,7 +10,7 @@
 //! intent becomes outbound traffic. No system in this module touches the
 //! simulation state, and no simulation system touches a socket.
 
-use bevy::math::Vec2;
+use bevy::math::{Vec2, Vec3};
 use bevy::prelude::*;
 use std::collections::HashMap;
 use std::io::{self, Read};
@@ -18,15 +18,17 @@ use std::net::{SocketAddr, TcpStream, ToSocketAddrs, UdpSocket};
 use std::time::{Duration, Instant};
 
 use crate::net::protocol::{
-    ClientTcp, ClientUdp, DEFAULT_TCP_PORT, INPUT_REDUNDANCY, PROTOCOL_VERSION, PlayerId, ServerTcp,
-    ServerUdp,
+    ClientTcp, ClientUdp, DEFAULT_TCP_PORT, INPUT_REDUNDANCY, InputCmd, PROTOCOL_VERSION, PlayerId,
+    ServerTcp, ServerUdp,
 };
 use crate::net::transport::{ClientTransport, ConnId, ServerTransport, TransportEvent};
 use crate::net::write_frame;
 
 /// Where players spawn. A domain constant, kept here because the session announces
 /// it in `PlayerJoined` before the simulation has produced a first snapshot.
-const SPAWN_POS: [f32; 2] = [0.0, 0.0];
+const SPAWN_POS: [f32; 3] = [0.0, 0.0, 0.0];
+/// Spawn yaw, announced alongside `SPAWN_POS`.
+const SPAWN_YAW: f32 = 0.0;
 
 /// Drops clients that go this long without any TCP or UDP traffic.
 const CLIENT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -52,6 +54,8 @@ pub struct PlayerInput {
     pub player: PlayerId,
     pub tick: u32,
     pub movement: Vec2,
+    pub yaw: f32,
+    pub jump: bool,
 }
 
 // ==================== Messages: client ====================
@@ -60,7 +64,8 @@ pub struct PlayerInput {
 #[derive(Message)]
 pub struct RemoteJoined {
     pub player: PlayerId,
-    pub pos: Vec2,
+    pub pos: Vec3,
+    pub yaw: f32,
 }
 
 /// A remote player left.
@@ -70,10 +75,12 @@ pub struct RemoteLeft {
 }
 
 /// An authoritative snapshot arrived. Carries every player, including ourself.
+/// An authoritative snapshot arrived. Carries every player, including ourself:
+/// `(id, position, vertical velocity, yaw, acked client tick)`.
 #[derive(Message)]
 pub struct SnapshotReceived {
     pub server_tick: u32,
-    pub players: Vec<(PlayerId, Vec2, u32)>,
+    pub players: Vec<(PlayerId, Vec3, f32, f32, u32)>,
 }
 
 /// The connection to the server was lost.
@@ -87,6 +94,8 @@ pub struct ServerConnectionLost;
 pub struct LocalInput {
     pub tick: u32,
     pub movement: Vec2,
+    pub yaw: f32,
+    pub jump: bool,
 }
 
 // ==================== Server state ====================
@@ -111,7 +120,7 @@ pub struct ServerSessions {
 /// here to fill the `Welcome`/`current_players` field. Decouples the session from
 /// the simulation's internal state: it depends on this contract, not on `SimState`.
 #[derive(Resource, Default)]
-pub struct Roster(pub Vec<(PlayerId, [f32; 2])>);
+pub struct Roster(pub Vec<(PlayerId, [f32; 3], f32)>);
 
 // ==================== Server systems ====================
 
@@ -172,11 +181,13 @@ pub fn server_ingest(
                 }
                 s.udp_addr = Some(addr);
                 s.last_seen = now;
-                for (i, mv) in msg.inputs.iter().enumerate() {
+                for (i, (mv, yaw, jump)) in msg.inputs.iter().enumerate() {
                     inputs.write(PlayerInput {
                         player: msg.player_id,
                         tick: msg.first_tick + i as u32,
                         movement: Vec2::new(mv[0], mv[1]),
+                        yaw: *yaw,
+                        jump: *jump,
                     });
                 }
             }
@@ -208,7 +219,7 @@ fn promote(
     sessions.next_id += 1;
     let token = rand::random::<u64>();
 
-    let current_players: Vec<(PlayerId, [f32; 2])> = roster.0.clone();
+    let current_players: Vec<(PlayerId, [f32; 3], f32)> = roster.0.clone();
     let welcome = ServerTcp::Welcome {
         player_id: id,
         token,
@@ -222,6 +233,7 @@ fn promote(
     let joined = ServerTcp::PlayerJoined {
         player_id: id,
         pos: SPAWN_POS,
+        yaw: SPAWN_YAW,
     };
     let others: Vec<ConnId> = sessions.players.values().map(|s| s.conn).collect();
     for c in others {
@@ -241,7 +253,7 @@ fn promote(
     sessions.conn_to_player.insert(conn, id);
     // Make the newcomer visible to same-tick joiners; the simulation overwrites
     // the roster with real positions each tick.
-    roster.0.push((id, SPAWN_POS));
+    roster.0.push((id, SPAWN_POS, SPAWN_YAW));
     connected.write(PlayerConnected { player: id });
 }
 
@@ -297,7 +309,7 @@ pub struct ClientSession {
 pub struct Connection {
     pub transport: ClientTransport,
     pub session: ClientSession,
-    pub roster: Vec<(PlayerId, Vec2)>,
+    pub roster: Vec<(PlayerId, Vec3, f32)>,
 }
 
 /// Connects to the server and performs the blocking `Hello`/`Welcome` handshake,
@@ -351,7 +363,7 @@ pub fn connect() -> io::Result<Connection> {
 
     let roster = current
         .into_iter()
-        .map(|(id, p)| (id, Vec2::new(p[0], p[1])))
+        .map(|(id, p, yaw)| (id, Vec3::new(p[0], p[1], p[2]), yaw))
         .collect();
 
     Ok(Connection {
@@ -404,11 +416,12 @@ pub fn client_recv_tcp(
             continue;
         };
         match msg {
-            ServerTcp::PlayerJoined { player_id, pos } => {
+            ServerTcp::PlayerJoined { player_id, pos, yaw } => {
                 info!("{player_id:?} joined");
                 joined.write(RemoteJoined {
                     player: player_id,
-                    pos: Vec2::new(pos[0], pos[1]),
+                    pos: Vec3::new(pos[0], pos[1], pos[2]),
+                    yaw,
                 });
             }
             ServerTcp::PlayerLeft { player_id } => {
@@ -433,7 +446,9 @@ pub fn client_recv_udp(
         let players = snap
             .players
             .iter()
-            .map(|(id, pos, ack)| (*id, Vec2::new(pos[0], pos[1]), *ack))
+            .map(|(id, pos, vel_y, yaw, ack)| {
+                (*id, Vec3::new(pos[0], pos[1], pos[2]), *vel_y, *yaw, *ack)
+            })
             .collect();
         snapshots.write(SnapshotReceived {
             server_tick: snap.server_tick,
@@ -451,15 +466,15 @@ pub fn client_send_input(
     mut local: MessageReader<LocalInput>,
 ) {
     for ev in local.read() {
-        history.push(ev.tick, ev.movement);
+        history.push(ev.tick, ev.movement, ev.yaw, ev.jump);
     }
 
     if let Some(tick) = history.latest {
         let start = tick.saturating_sub(INPUT_REDUNDANCY as u32 - 1);
-        let inputs: Vec<[f32; 2]> = (start..=tick)
+        let inputs: Vec<InputCmd> = (start..=tick)
             .map(|t| {
-                let mv = history.get(t);
-                [mv.x, mv.y]
+                let (mv, yaw, jump) = history.get(t);
+                ([mv.x, mv.y], yaw, jump)
             })
             .collect();
         let msg = ClientUdp {
@@ -480,26 +495,26 @@ pub fn client_send_input(
 /// Small ring buffer of recent local inputs, owned by the send system so gameplay
 /// doesn't have to know about the wire-level redundancy window.
 pub struct InputHistory {
-    inputs: [Vec2; INPUT_REDUNDANCY],
+    inputs: [(Vec2, f32, bool); INPUT_REDUNDANCY],
     latest: Option<u32>,
 }
 
 impl Default for InputHistory {
     fn default() -> Self {
         Self {
-            inputs: [Vec2::ZERO; INPUT_REDUNDANCY],
+            inputs: [(Vec2::ZERO, 0.0, false); INPUT_REDUNDANCY],
             latest: None,
         }
     }
 }
 
 impl InputHistory {
-    fn push(&mut self, tick: u32, movement: Vec2) {
-        self.inputs[tick as usize % INPUT_REDUNDANCY] = movement;
+    fn push(&mut self, tick: u32, movement: Vec2, yaw: f32, jump: bool) {
+        self.inputs[tick as usize % INPUT_REDUNDANCY] = (movement, yaw, jump);
         self.latest = Some(tick);
     }
 
-    fn get(&self, tick: u32) -> Vec2 {
+    fn get(&self, tick: u32) -> (Vec2, f32, bool) {
         self.inputs[tick as usize % INPUT_REDUNDANCY]
     }
 }

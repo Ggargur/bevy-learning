@@ -6,6 +6,8 @@ mod loading;
 mod menu;
 pub mod net;
 mod player;
+mod view;
+mod world;
 
 use crate::actions::ActionsPlugin;
 use crate::audio::InternalAudioPlugin;
@@ -14,6 +16,8 @@ use crate::menu::MenuPlugin;
 use crate::net::client::NetClientPlugin;
 use crate::net::shared::TICK_HZ;
 use crate::player::PlayerPlugin;
+use crate::view::ViewPlugin;
+use crate::world::WorldPlugin;
 
 use bevy::app::App;
 #[cfg(debug_assertions)]
@@ -47,6 +51,8 @@ impl Plugin for GamePlugin {
                 InternalAudioPlugin,
                 PlayerPlugin,
                 NetClientPlugin,
+                ViewPlugin,
+                WorldPlugin,
             ));
 
         #[cfg(debug_assertions)]
